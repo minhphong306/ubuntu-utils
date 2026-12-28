@@ -100,10 +100,7 @@ fn entry_row(text: &str, timestamp: i64) -> gtk4::ListBoxRow {
 }
 
 fn section_heading(text: &str) -> gtk4::Label {
-    let label = gtk4::Label::builder()
-        .label(text)
-        .xalign(0.0)
-        .build();
+    let label = gtk4::Label::builder().label(text).xalign(0.0).build();
     label.add_css_class("heading");
     label
 }
@@ -176,10 +173,9 @@ pub fn build(app: &Application, ctx: UiContext) {
             let Some(view) = weak.upgrade() else { return };
             let index = row.index();
             let filtered = view.filtered.borrow();
-            if let (Some(text), Some(display)) = (
-                filtered.get(index as usize),
-                gtk4::gdk::Display::default(),
-            ) {
+            if let (Some(text), Some(display)) =
+                (filtered.get(index as usize), gtk4::gdk::Display::default())
+            {
                 display.clipboard().set_text(text);
             }
         });
@@ -253,18 +249,13 @@ pub fn build(app: &Application, ctx: UiContext) {
 
     // ---- Clipboard watcher ----
     if config.clipboard.enabled
-        && let (Some(display), Some(view)) =
-            (gtk4::gdk::Display::default(), clipboard_view.clone())
+        && let (Some(display), Some(view)) = (gtk4::gdk::Display::default(), clipboard_view.clone())
     {
         let on_change: Rc<dyn Fn()> = Rc::new(move || {
             view.persist();
             view.refresh("");
         });
-        crate::modules::clipboard::watch(
-            &display.clipboard(),
-            history.clone(),
-            on_change,
-        );
+        crate::modules::clipboard::watch(&display.clipboard(), history.clone(), on_change);
     }
 
     // ---- 1 Hz timer: network sampling + keep-awake countdown ----
@@ -275,17 +266,15 @@ pub fn build(app: &Application, ctx: UiContext) {
         let awake_controls = awake_controls.clone();
         let enabled = config.clone();
         gtk4::glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
-            if enabled.network.enabled && let Ok((rx, tx)) = sampler.sample() {
+            if enabled.network.enabled
+                && let Ok((rx, tx)) = sampler.sample()
+            {
                 shared.lock().unwrap().net = crate::state::NetRates {
                     rx_bps: rx,
                     tx_bps: tx,
                 };
                 if let Some(label) = &net_label {
-                    label.set_label(&format!(
-                        "↓ {}  ↑ {}",
-                        format_rate(rx),
-                        format_rate(tx)
-                    ));
+                    label.set_label(&format!("↓ {}  ↑ {}", format_rate(rx), format_rate(tx)));
                 }
             }
             if let Some((dropdown, countdown, syncing)) = &awake_controls {
@@ -298,8 +287,7 @@ pub fn build(app: &Application, ctx: UiContext) {
                 let wanted = KeepAwake::PRESETS
                     .iter()
                     .position(|&p| p == mode)
-                    .unwrap_or(KeepAwake::PRESETS.len() - 1)
-                    as u32;
+                    .unwrap_or(KeepAwake::PRESETS.len() - 1) as u32;
                 if dropdown.selected() != wanted {
                     syncing.set(true);
                     dropdown.set_selected(wanted);

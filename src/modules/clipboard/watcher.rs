@@ -29,16 +29,13 @@ pub fn watch(
         }
         let history = history.clone();
         let on_change = on_change.clone();
-        clipboard.read_text_async(
-            gtk4::gio::Cancellable::NONE,
-            move |result| match result {
-                Ok(Some(text)) => {
-                    history.borrow_mut().push(text.to_string(), now_unix());
-                    on_change();
-                }
-                Ok(None) => {}
-                Err(err) => eprintln!("ubuntu-utils: clipboard read failed: {err}"),
-            },
-        );
+        clipboard.read_text_async(gtk4::gio::Cancellable::NONE, move |result| match result {
+            Ok(Some(text)) => {
+                history.borrow_mut().push(text.to_string(), now_unix());
+                on_change();
+            }
+            Ok(None) => {}
+            Err(err) => eprintln!("ubuntu-utils: clipboard read failed: {err}"),
+        });
     });
 }

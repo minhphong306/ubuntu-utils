@@ -30,11 +30,7 @@ impl UbuntuTray {
 
     fn keep_awake_text(&self) -> String {
         let state = self.shared.lock().unwrap();
-        describe(
-            state.keep_awake,
-            state.keep_awake_deadline,
-            Instant::now(),
-        )
+        describe(state.keep_awake, state.keep_awake_deadline, Instant::now())
     }
 
     fn selected_preset(&self) -> usize {
@@ -114,15 +110,12 @@ impl ksni::Tray for UbuntuTray {
                         RadioGroup {
                             selected: self.selected_preset(),
                             select: Box::new(|this: &mut Self, index| {
-                                let mode = KeepAwake::PRESETS
-                                    .get(index)
-                                    .copied()
-                                    .unwrap_or_default();
+                                let mode =
+                                    KeepAwake::PRESETS.get(index).copied().unwrap_or_default();
                                 {
                                     let mut state = this.shared.lock().unwrap();
                                     state.keep_awake = mode;
-                                    state.keep_awake_deadline =
-                                        mode.deadline(Instant::now());
+                                    state.keep_awake_deadline = mode.deadline(Instant::now());
                                 }
                                 let _ = this.bg_tx.send(BgCommand::SetKeepAwake(mode));
                             }),

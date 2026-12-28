@@ -80,8 +80,7 @@ impl ClipboardHistory {
         let file = HistoryFile {
             entries: self.entries.clone(),
         };
-        let json = serde_json::to_string_pretty(&file)
-            .map_err(io::Error::other)?;
+        let json = serde_json::to_string_pretty(&file).map_err(io::Error::other)?;
         std::fs::write(path, json)
     }
 }
