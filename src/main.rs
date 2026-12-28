@@ -57,6 +57,28 @@ fn main() -> gtk4::glib::ExitCode {
                         None
                     }
                 };
+                // Session-bus interface read by the GNOME Shell
+                // extension that draws network speed on the panel.
+                let _speed_conn = match zbus::Connection::session().await {
+                    Ok(conn) => {
+                        let iface = modules::network::SpeedInterface::new(shared.clone());
+                        if let Err(err) = conn
+                            .object_server()
+                            .at(modules::network::OBJECT_PATH, iface)
+                            .await
+                        {
+                            eprintln!("ubuntu-utils: speed object failed: {err}");
+                        }
+                        if let Err(err) = conn.request_name(modules::network::BUS_NAME).await {
+                            eprintln!("ubuntu-utils: could not own speed bus name: {err}");
+                        }
+                        Some(conn)
+                    }
+                    Err(err) => {
+                        eprintln!("ubuntu-utils: session bus unavailable: {err}");
+                        None
+                    }
+                };
                 modules::keep_awake::run_controller(bg_rx, shared, handle, ui_tx).await;
             });
         });

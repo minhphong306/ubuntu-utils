@@ -1,0 +1,7 @@
+{
+  "uuid": "ubuntu-utils-speed@local",
+  "name": "Ubuntu Utils — Network Speed",
+  "description": "Shows network throughput from the ubuntu-utils app on the GNOME panel.",
+  "shell-version": ["46"],
+  "version": 1
+}

@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Instant;
 
 use gtk4::glib::ControlFlow;
@@ -9,7 +9,7 @@ use gtk4::{Application, ApplicationWindow, Orientation};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::Config;
-use crate::modules::clipboard::ClipboardHistory;
+use crate::modules::clipboard::{ClipboardHistory, DEFAULT_TAB};
 use crate::modules::keep_awake::{KeepAwake, describe};
 use crate::modules::network::{NetSampler, format_rate};
 use crate::state::{BgCommand, Shared, UiEvent};
@@ -24,31 +24,98 @@ pub struct UiContext {
     pub history_path: PathBuf,
 }
 
+/// Clipboard section: a CopyQ-style tab bar plus the filtered entry list.
 struct ClipboardView {
     history: Rc<RefCell<ClipboardHistory>>,
+    /// Name of the tab currently shown.
+    active_tab: RefCell<String>,
     /// Texts of the currently displayed (filtered) rows, newest first.
     filtered: RefCell<Vec<String>>,
+    /// Guards feedback loops when widgets are updated programmatically.
+    syncing: Cell<bool>,
+    tab_bar: gtk4::Box,
     list: gtk4::ListBox,
     heading: gtk4::Label,
+    search: gtk4::SearchEntry,
+    window: ApplicationWindow,
     path: PathBuf,
 }
 
 impl ClipboardView {
-    fn refresh(&self, query: &str) {
+    fn query(&self) -> String {
+        self.search.text().to_lowercase()
+    }
+
+    /// Rebuild both the tab bar and the entry list.
+    fn refresh(&self) {
+        self.refresh_tabs();
+        self.refresh_list();
+    }
+
+    fn refresh_tabs(&self) {
+        while let Some(child) = self.tab_bar.first_child() {
+            self.tab_bar.remove(&child);
+        }
+        self.syncing.set(true);
+        let active = self.active_tab.borrow().clone();
+        let mut group: Option<gtk4::ToggleButton> = None;
+        for name in self.history.borrow().tab_names() {
+            let button = gtk4::ToggleButton::with_label(name);
+            if let Some(first) = &group {
+                button.set_group(Some(first));
+            } else {
+                group = Some(button.clone());
+            }
+            if name == active {
+                button.set_active(true);
+            }
+            let name_string = name.to_string();
+            let weak = WEAK_VIEW.with(|w| w.borrow().clone());
+            button.connect_toggled(move |button| {
+                if button.is_active()
+                    && let Some(view) = weak.upgrade()
+                {
+                    if view.syncing.get() {
+                        return;
+                    }
+                    *view.active_tab.borrow_mut() = name_string.clone();
+                    view.refresh_list();
+                }
+            });
+            self.attach_tab_menu(&button, name);
+            self.tab_bar.append(&button);
+        }
+        // "+" button to add a tab.
+        let add = gtk4::Button::with_label("+");
+        add.set_tooltip_text(Some("New tab"));
+        let weak = WEAK_VIEW.with(|w| w.borrow().clone());
+        add.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.add_tab_dialog();
+            }
+        });
+        self.tab_bar.append(&add);
+        self.syncing.set(false);
+    }
+
+    fn refresh_list(&self) {
         while let Some(row) = self.list.row_at_index(0) {
             self.list.remove(&row);
         }
-        let query = query.to_lowercase();
+        let query = self.query();
+        let active = self.active_tab.borrow().clone();
         let filtered: Vec<String> = {
             let history = self.history.borrow();
+            let entries = history.entries(&active);
             self.heading
-                .set_label(&format!("Clipboard history ({})", history.len()));
-            history
-                .entries()
+                .set_label(&format!("Clipboard history — {active} ({})", entries.len()));
+            entries
                 .iter()
-                .filter(|e| query.is_empty() || e.text.to_lowercase().contains(&query))
-                .map(|e| {
-                    self.list.append(&entry_row(e.text.trim(), e.timestamp));
+                .enumerate()
+                .filter(|(_, e)| query.is_empty() || e.text.to_lowercase().contains(&query))
+                .map(|(index, e)| {
+                    self.list
+                        .append(&self.entry_row(&e.text, e.timestamp, index));
                     e.text.clone()
                 })
                 .collect()
@@ -56,8 +123,216 @@ impl ClipboardView {
         *self.filtered.borrow_mut() = filtered;
     }
 
+    fn entry_row(&self, text: &str, timestamp: i64, index: usize) -> gtk4::ListBoxRow {
+        let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let label = gtk4::Label::builder()
+            .label(&single_line)
+            .xalign(0.0)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .build();
+        label.set_tooltip_text(Some(text));
+
+        let time = gtk4::Label::builder()
+            .label(format_timestamp(timestamp))
+            .xalign(0.0)
+            .build();
+        time.add_css_class("dim-label");
+        time.add_css_class("caption");
+
+        let vbox = gtk4::Box::new(Orientation::Vertical, 2);
+        vbox.append(&label);
+        vbox.append(&time);
+        let row = gtk4::ListBoxRow::new();
+        row.set_child(Some(&vbox));
+
+        // Right click -> "Move to" menu.
+        let weak = WEAK_VIEW.with(|w| w.borrow().clone());
+        let row_for_menu = row.clone();
+        let click = gtk4::GestureClick::new();
+        click.set_button(3);
+        click.connect_pressed(move |_, _, _, _| {
+            if let Some(view) = weak.upgrade() {
+                view.move_menu(&row_for_menu, index);
+            }
+        });
+        row.add_controller(click);
+        row
+    }
+
+    /// Popover listing destination tabs for the entry at `index`.
+    fn move_menu(&self, row: &gtk4::ListBoxRow, index: usize) {
+        let menu = gtk4::Popover::new();
+        let vbox = gtk4::Box::new(Orientation::Vertical, 4);
+        vbox.set_margin_top(6);
+        vbox.set_margin_bottom(6);
+        vbox.set_margin_start(6);
+        vbox.set_margin_end(6);
+        let heading = gtk4::Label::builder().label("Move to:").xalign(0.0).build();
+        heading.add_css_class("dim-label");
+        vbox.append(&heading);
+
+        let active = self.active_tab.borrow().clone();
+        let destinations: Vec<String> = self
+            .history
+            .borrow()
+            .tab_names()
+            .iter()
+            .filter(|n| **n != active)
+            .map(|n| n.to_string())
+            .collect();
+        if destinations.is_empty() {
+            let empty = gtk4::Label::new(Some("No other tabs"));
+            empty.add_css_class("dim-label");
+            vbox.append(&empty);
+        }
+        for dest in destinations {
+            let button = gtk4::Button::with_label(&dest);
+            let weak = WEAK_VIEW.with(|w| w.borrow().clone());
+            let menu = menu.clone();
+            button.connect_clicked(move |_| {
+                menu.popdown();
+                if let Some(view) = weak.upgrade() {
+                    let active = view.active_tab.borrow().clone();
+                    if view.history.borrow_mut().move_entry(&active, index, &dest) {
+                        view.persist();
+                        view.refresh_list();
+                    }
+                }
+            });
+            vbox.append(&button);
+        }
+        menu.set_child(Some(&vbox));
+        menu.set_parent(row);
+        menu.popup();
+    }
+
+    /// Right-click menu on a tab button: Rename / Delete.
+    fn attach_tab_menu(&self, button: &gtk4::ToggleButton, name: &str) {
+        let name = name.to_string();
+        let weak = WEAK_VIEW.with(|w| w.borrow().clone());
+        let parent = button.clone();
+        let click = gtk4::GestureClick::new();
+        click.set_button(3);
+        click.connect_pressed(move |_, _, _, _| {
+            if weak.upgrade().is_none() || name == DEFAULT_TAB {
+                return; // the default tab cannot be renamed or deleted
+            }
+            let menu = gtk4::Popover::new();
+            let vbox = gtk4::Box::new(Orientation::Vertical, 4);
+            vbox.set_margin_top(6);
+            vbox.set_margin_bottom(6);
+            vbox.set_margin_start(6);
+            vbox.set_margin_end(6);
+
+            let rename = gtk4::Button::with_label("Rename…");
+            let rename_name = name.clone();
+            let menu2 = menu.clone();
+            let weak2 = weak.clone();
+            rename.connect_clicked(move |_| {
+                menu2.popdown();
+                if let Some(view) = weak2.upgrade() {
+                    view.rename_tab_dialog(&rename_name);
+                }
+            });
+            let delete = gtk4::Button::with_label("Delete");
+            let delete_name = name.clone();
+            let weak3 = weak.clone();
+            let menu3 = menu.clone();
+            delete.connect_clicked(move |_| {
+                menu3.popdown();
+                if let Some(view) = weak3.upgrade() {
+                    view.delete_tab(&delete_name);
+                }
+            });
+            vbox.append(&rename);
+            vbox.append(&delete);
+            menu.set_child(Some(&vbox));
+            menu.set_parent(&parent);
+            menu.popup();
+        });
+        button.add_controller(click);
+    }
+
+    /// Small modal window asking for a tab name.
+    fn name_dialog(&self, title: &str, initial: &str, on_done: impl Fn(&Self, &str) + 'static) {
+        let dialog = gtk4::Window::builder()
+            .title(title)
+            .transient_for(&self.window)
+            .modal(true)
+            .default_width(300)
+            .build();
+        let vbox = gtk4::Box::new(Orientation::Vertical, 8);
+        vbox.set_margin_top(12);
+        vbox.set_margin_bottom(12);
+        vbox.set_margin_start(12);
+        vbox.set_margin_end(12);
+        let entry = gtk4::Entry::builder().text(initial).build();
+        let create = gtk4::Button::with_label("OK");
+        create.add_css_class("suggested-action");
+        vbox.append(&entry);
+        vbox.append(&create);
+        dialog.set_child(Some(&vbox));
+
+        let weak = WEAK_VIEW.with(|w| w.borrow().clone());
+        let dialog2 = dialog.clone();
+        let entry2 = entry.clone();
+        let on_done = Rc::new(on_done);
+        create.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                on_done(&view, &entry2.text());
+            }
+            dialog2.close();
+        });
+        let create2 = create.clone();
+        entry.connect_activate(move |_| create2.emit_clicked());
+        dialog.present();
+    }
+
+    fn add_tab_dialog(&self) {
+        self.name_dialog("New tab", "", |view, name| {
+            if view.history.borrow_mut().add_tab(name) {
+                view.persist();
+                view.refresh_tabs();
+            }
+        });
+    }
+
+    fn rename_tab_dialog(&self, old: &str) {
+        let old = old.to_string();
+        let initial = old.clone();
+        self.name_dialog(
+            &format!("Rename tab “{old}”"),
+            &initial,
+            move |view, name| {
+                if view.history.borrow_mut().rename_tab(&old, name) {
+                    *view.active_tab.borrow_mut() = name.trim().to_string();
+                    view.persist();
+                    view.refresh();
+                }
+            },
+        );
+    }
+
+    fn delete_tab(&self, name: &str) {
+        if self.history.borrow_mut().remove_tab(name) {
+            if *self.active_tab.borrow() == name {
+                *self.active_tab.borrow_mut() = DEFAULT_TAB.to_string();
+            }
+            self.persist();
+            self.refresh();
+        }
+    }
+
+    /// "Clear this tab" in the window clears the active tab.
     fn clear(&self) {
-        self.history.borrow_mut().clear();
+        let active = self.active_tab.borrow().clone();
+        self.clear_named(&active);
+    }
+
+    /// Clear a specific tab (used by the tray, which always clears the
+    /// default tab where new clips accumulate).
+    fn clear_named(&self, name: &str) {
+        self.history.borrow_mut().clear_tab(name);
         self.persist();
     }
 
@@ -68,35 +343,46 @@ impl ClipboardView {
     }
 }
 
+// The clipboard view is only reachable through weak references stored in
+// signal closures, which cannot capture `self` during construction. A
+// thread-local keeps the latest instance available to those closures;
+// the window is single-threaded so this is safe.
+thread_local! {
+    static WEAK_VIEW: RefCell<Weak<ClipboardView>> = const { RefCell::new(Weak::new()) };
+}
+
+impl ClipboardView {
+    fn new(
+        history: Rc<RefCell<ClipboardHistory>>,
+        path: PathBuf,
+        window: ApplicationWindow,
+        tab_bar: gtk4::Box,
+        list: gtk4::ListBox,
+        heading: gtk4::Label,
+        search: gtk4::SearchEntry,
+    ) -> Rc<Self> {
+        let view = Rc::new(Self {
+            history,
+            active_tab: RefCell::new(DEFAULT_TAB.to_string()),
+            filtered: RefCell::new(Vec::new()),
+            syncing: Cell::new(false),
+            tab_bar,
+            list,
+            heading,
+            search,
+            window,
+            path,
+        });
+        WEAK_VIEW.with(|w| *w.borrow_mut() = Rc::downgrade(&view));
+        view
+    }
+}
+
 fn format_timestamp(ts: i64) -> String {
     gtk4::glib::DateTime::from_unix_local(ts)
         .and_then(|dt| dt.format("%Y-%m-%d %H:%M:%S"))
         .map(|s| s.to_string())
         .unwrap_or_default()
-}
-
-fn entry_row(text: &str, timestamp: i64) -> gtk4::ListBoxRow {
-    let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let label = gtk4::Label::builder()
-        .label(&single_line)
-        .xalign(0.0)
-        .ellipsize(gtk4::pango::EllipsizeMode::End)
-        .build();
-    label.set_tooltip_text(Some(text));
-
-    let time = gtk4::Label::builder()
-        .label(format_timestamp(timestamp))
-        .xalign(0.0)
-        .build();
-    time.add_css_class("dim-label");
-    time.add_css_class("caption");
-
-    let vbox = gtk4::Box::new(Orientation::Vertical, 2);
-    vbox.append(&label);
-    vbox.append(&time);
-    let row = gtk4::ListBoxRow::new();
-    row.set_child(Some(&vbox));
-    row
 }
 
 fn section_heading(text: &str) -> gtk4::Label {
@@ -120,8 +406,8 @@ pub fn build(app: &Application, ctx: UiContext) {
     let window = ApplicationWindow::builder()
         .application(app)
         .title("Ubuntu Utils")
-        .default_width(520)
-        .default_height(600)
+        .default_width(560)
+        .default_height(640)
         .build();
     // Closing the window hides it; the app keeps running in the tray.
     window.connect_close_request(|window| {
@@ -141,6 +427,15 @@ pub fn build(app: &Application, ctx: UiContext) {
         let heading = section_heading("Clipboard history");
         vbox.append(&heading);
 
+        // Tab bar inside a horizontal scroller so many tabs still fit.
+        let tab_bar = gtk4::Box::new(Orientation::Horizontal, 4);
+        let tab_scroller = gtk4::ScrolledWindow::builder()
+            .child(&tab_bar)
+            .hscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vscrollbar_policy(gtk4::PolicyType::Never)
+            .build();
+        vbox.append(&tab_scroller);
+
         let search = gtk4::SearchEntry::builder()
             .placeholder_text("Filter clipboard…")
             .build();
@@ -155,17 +450,19 @@ pub fn build(app: &Application, ctx: UiContext) {
             .build();
         vbox.append(&scrolled);
 
-        let clear = gtk4::Button::with_label("Clear history");
+        let clear = gtk4::Button::with_label("Clear this tab");
         vbox.append(&clear);
 
-        let view = Rc::new(ClipboardView {
-            history: history.clone(),
-            filtered: RefCell::new(Vec::new()),
+        let view = ClipboardView::new(
+            history.clone(),
+            history_path.clone(),
+            window.clone(),
+            tab_bar,
             list,
             heading,
-            path: history_path.clone(),
-        });
-        view.refresh("");
+            search.clone(),
+        );
+        view.refresh();
 
         // Row activated -> copy text back to the clipboard.
         let weak = Rc::downgrade(&view);
@@ -181,9 +478,9 @@ pub fn build(app: &Application, ctx: UiContext) {
         });
 
         let weak = Rc::downgrade(&view);
-        search.connect_search_changed(move |entry| {
+        search.connect_search_changed(move |_| {
             if let Some(view) = weak.upgrade() {
-                view.refresh(&entry.text());
+                view.refresh_list();
             }
         });
 
@@ -191,7 +488,7 @@ pub fn build(app: &Application, ctx: UiContext) {
         clear.connect_clicked(move |_| {
             if let Some(view) = weak.upgrade() {
                 view.clear();
-                view.refresh("");
+                view.refresh_list();
             }
         });
 
@@ -253,7 +550,7 @@ pub fn build(app: &Application, ctx: UiContext) {
     {
         let on_change: Rc<dyn Fn()> = Rc::new(move || {
             view.persist();
-            view.refresh("");
+            view.refresh_list();
         });
         crate::modules::clipboard::watch(&display.clipboard(), history.clone(), on_change);
     }
@@ -315,8 +612,8 @@ pub fn build(app: &Application, ctx: UiContext) {
                     }
                     UiEvent::ClearClipboardHistory => {
                         if let Some(view) = &view {
-                            view.clear();
-                            view.refresh("");
+                            view.clear_named(DEFAULT_TAB);
+                            view.refresh_list();
                         }
                     }
                     UiEvent::QuitDone => app.quit(),
@@ -330,7 +627,6 @@ pub fn build(app: &Application, ctx: UiContext) {
         app.connect_shutdown(move |_| view.persist());
     }
 
-    // Give the window a reasonable minimum size on first show.
     window.set_size_request(400, 300);
     let _ = window; // stays owned by the Application
 }
