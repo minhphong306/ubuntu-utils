@@ -2,9 +2,10 @@
 name = "ubuntu-utils"
 version = "0.1.0"
 edition = "2024"
+description = "System tray utilities for Ubuntu/GNOME: clipboard history, network speed, keep-awake, VPN manager"
 
 [dependencies]
-gtk4 = "0.9"
+gtk4 = { version = "0.9", features = ["v4_10"] }
 ksni = "0.3"
 zbus = "5"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
@@ -12,3 +13,18 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"
 async-channel = "2"
+
+[profile.release]
+strip = true
+lto = "thin"
+
+[package.metadata.deb]
+maintainer = "minhphong306"
+section = "utils"
+depends = "$auto"
+assets = [
+    ["target/release/ubuntu-utils", "usr/bin/", "755"],
+    ["packaging/ubuntu-utils.desktop", "usr/share/applications/", "644"],
+    ["gnome-extension/*", "usr/share/ubuntu-utils/gnome-extension/", "644"],
+    ["README.md", "usr/share/doc/ubuntu-utils/README.md", "644"],
+]

@@ -9,6 +9,7 @@ pub struct Config {
     pub clipboard: ClipboardConfig,
     pub network: NetworkConfig,
     pub keep_awake: KeepAwakeConfig,
+    pub vpn: VpnConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -31,6 +32,12 @@ pub struct KeepAwakeConfig {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct VpnConfig {
+    pub enabled: bool,
+}
+
 impl Default for ClipboardConfig {
     fn default() -> Self {
         Self {
@@ -47,6 +54,12 @@ impl Default for NetworkConfig {
 }
 
 impl Default for KeepAwakeConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl Default for VpnConfig {
     fn default() -> Self {
         Self { enabled: true }
     }
@@ -80,6 +93,7 @@ mod tests {
         assert!(cfg.clipboard.enabled);
         assert!(cfg.network.enabled);
         assert!(cfg.keep_awake.enabled);
+        assert!(cfg.vpn.enabled);
         assert_eq!(cfg.clipboard.max_entries, 500);
     }
 

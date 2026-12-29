@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Ubuntu Utils
+Comment=System tray utilities: clipboard history, network speed, keep-awake, VPN
+Exec=ubuntu-utils
+Icon=utilities-system-monitor
+Terminal=false
+Categories=Utility;
+Keywords=tray;clipboard;network;vpn;

@@ -30,6 +30,11 @@ pub fn clipboard_history_file() -> PathBuf {
     data_dir().join("clipboard-history.json")
 }
 
+/// Remembered `.ovpn` files seen in OpenVPN 3 sessions, for reconnect.
+pub fn vpn_profiles_file() -> PathBuf {
+    data_dir().join("vpn-profiles.json")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

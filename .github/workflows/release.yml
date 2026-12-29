@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libgtk-4-dev
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package tarball
+        run: |
+          mkdir -p dist
+          tar czf dist/ubuntu-utils-x86_64-unknown-linux-gnu.tar.gz \
+            -C target/release ubuntu-utils \
+            -C "$GITHUB_WORKSPACE" gnome-extension README.md
+
+      - uses: taiki-e/install-action@cargo-deb
+
+      - name: Build .deb package
+        run: |
+          cargo deb --no-build
+          cp target/debian/*.deb dist/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

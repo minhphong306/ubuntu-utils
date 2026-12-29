@@ -7,6 +7,30 @@ Ubuntu's built-in AppIndicator extension) with an optional GTK4 window.
 Target: Ubuntu 24.04 / GNOME Shell 46. It uses GDK and D-Bus only, so it
 works on both X11 and Wayland sessions.
 
+## Install a release
+
+Grab `ubuntu-utils_*.deb` or `ubuntu-utils-*-linux-gnu.tar.gz` from
+[GitHub Releases](../../releases). On a stock Ubuntu desktop (GTK 4 is
+already installed):
+
+```sh
+# .deb — installs /usr/bin/ubuntu-utils and an app-menu entry
+sudo apt install ./ubuntu-utils_*_amd64.deb
+
+# or the tarball — binary + companion GNOME extension
+sudo install -m755 ubuntu-utils /usr/local/bin/
+```
+
+The VPN section talks to `openvpn3` and `nmcli` when present; without
+them it simply shows "No VPN connections found".
+
+Releases are built by `.github/workflows/release.yml` whenever a `v*`
+tag is pushed:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
 ## Features
 
 | Feature | Description |
@@ -14,6 +38,7 @@ works on both X11 and Wayland sessions.
 | Clipboard manager | Watches `gdk::Clipboard` for text changes, keeps a deduplicated capped history (default 500 per tab) persisted to `~/.local/share/ubuntu-utils/clipboard-history.json`. Browse, search, click-to-copy-back, and clear from the window; clear from the tray menu. Clips can be organized into CopyQ-style **tabs**: a built-in `Clipboard` tab receives every new clip, and user-created tabs can be added (`+` button), renamed or deleted (right-click a tab). Right-click an entry to move it to another tab. Tabs and their entries are persisted across restarts. |
 | Network speed | Samples `/proc/net/dev` once per second across non-loopback interfaces. Current ↓/↑ rate is shown in the tray tooltip, the tray menu, the window, and — via the optional GNOME Shell extension below — directly on the top panel. |
 | Keep awake | Presets: 15 min, 30 min, 1 hour, indefinite, off. Blocks suspend via `org.freedesktop.login1.Manager.Inhibit` ("sleep", block mode) and session idle/screen blanking via `org.gnome.SessionManager.Inhibit`. Inhibitors are released on expiry, on "Off", and on quit. Remaining time is shown in the window and the tray tooltip/menu. |
+| VPN manager | Lists VPN connections from OpenVPN 3 (`openvpn3 sessions-list` / `configs-list`) and NetworkManager (`vpn`/`wireguard` profiles via `nmcli`), with device and remote endpoint for active ones. Each entry gets a Disconnect (or Connect) button — OpenVPN 3 sessions are disconnected with `session-manage --disconnect`, profiles are (re)started with `session-start --background`, NetworkManager profiles with `nmcli connection up/down`. `.ovpn` files seen in running sessions — or picked via "Add .ovpn profile…" — are remembered in `~/.local/share/ubuntu-utils/vpn-profiles.json` so they can be reconnected later. |
 
 ## Panel speed indicator (GNOME Shell extension)
 
@@ -74,6 +99,9 @@ enabled = true
 
 [keep_awake]
 enabled = true
+
+[vpn]
+enabled = true
 ```
 
 ## Layout
@@ -89,6 +117,8 @@ src/
     clipboard/                tabbed history store + gdk clipboard watcher
     network/                  /proc/net/dev sampler + Speed D-Bus interface
     keep_awake/               presets, D-Bus inhibitors, controller task
+    vpn/                      openvpn3 + nmcli listing, connect/disconnect,
+                              remembered .ovpn profiles
 gnome-extension/              companion GNOME Shell extension (panel speed)
 ```
 

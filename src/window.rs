@@ -12,6 +12,7 @@ use crate::config::Config;
 use crate::modules::clipboard::{ClipboardHistory, DEFAULT_TAB};
 use crate::modules::keep_awake::{KeepAwake, describe};
 use crate::modules::network::{NetSampler, format_rate};
+use crate::modules::vpn::{self, Vpn};
 use crate::state::{BgCommand, Shared, UiEvent};
 
 /// Everything the GTK side needs from the rest of the application.
@@ -378,6 +379,213 @@ impl ClipboardView {
     }
 }
 
+/// Messages from VPN worker threads back to the GTK main thread.
+enum VpnMsg {
+    /// Result of a `vpn::list` call.
+    List(Vec<Vpn>),
+    /// Result of a connect/disconnect call.
+    ActionDone(Result<(), String>),
+}
+
+/// VPN section: running sessions and connectable profiles, each with a
+/// Connect/Disconnect button. Listing and actions spawn helper commands
+/// (`openvpn3`, `nmcli`), so they run on worker threads and report back
+/// through an `async_channel`.
+struct VpnView {
+    window: ApplicationWindow,
+    profiles_path: PathBuf,
+    list: gtk4::ListBox,
+    heading: gtk4::Label,
+    /// Dim status line: errors, or "No VPN connections found".
+    hint: gtk4::Label,
+    tx: async_channel::Sender<VpnMsg>,
+    /// Guards against overlapping `vpn::list` worker threads.
+    in_flight: Cell<bool>,
+}
+
+impl VpnView {
+    fn refresh(&self) {
+        if self.in_flight.replace(true) {
+            return;
+        }
+        let tx = self.tx.clone();
+        let path = self.profiles_path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(VpnMsg::List(vpn::list(&path)));
+        });
+    }
+
+    fn act(&self, entry: Vpn) {
+        let connect = !entry.connected;
+        self.hint.set_label("");
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = if connect {
+                vpn::connect(&entry)
+            } else {
+                vpn::disconnect(&entry)
+            };
+            let _ = tx.send_blocking(VpnMsg::ActionDone(result));
+        });
+    }
+
+    fn handle(&self, msg: VpnMsg) {
+        match msg {
+            VpnMsg::List(entries) => self.render(&entries),
+            VpnMsg::ActionDone(result) => {
+                if let Err(err) = result {
+                    self.hint.set_label(&err);
+                }
+                // Give the backend a moment to settle, then re-list.
+                let weak = WEAK_VPN.with(|w| w.borrow().clone());
+                gtk4::glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(700),
+                    move || {
+                        if let Some(view) = weak.upgrade() {
+                            view.refresh();
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    fn render(&self, entries: &[Vpn]) {
+        self.in_flight.set(false);
+        while let Some(row) = self.list.row_at_index(0) {
+            self.list.remove(&row);
+        }
+        let active = entries.iter().filter(|e| e.connected).count();
+        self.heading.set_label(&if active > 0 {
+            format!("VPN ({active} connected)")
+        } else {
+            "VPN".to_string()
+        });
+        if entries.is_empty() {
+            self.hint.set_label("No VPN connections found");
+            return;
+        }
+        self.hint.set_label("");
+        for entry in entries {
+            self.list.append(&self.row(entry));
+        }
+    }
+
+    fn row(&self, entry: &Vpn) -> gtk4::ListBoxRow {
+        let name = gtk4::Label::builder()
+            .label(&entry.name)
+            .xalign(0.0)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .build();
+
+        let mut parts = vec![entry.backend.label().to_string()];
+        if entry.connected {
+            parts.push("connected".to_string());
+            if let Some(device) = &entry.device {
+                parts.push(device.clone());
+            }
+            if let Some(remote) = &entry.remote {
+                parts.push(remote.clone());
+            }
+        } else {
+            parts.push("not connected".to_string());
+        }
+        let sub = gtk4::Label::builder()
+            .label(parts.join(" · "))
+            .xalign(0.0)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .build();
+        sub.add_css_class("dim-label");
+        sub.add_css_class("caption");
+
+        let text = gtk4::Box::new(Orientation::Vertical, 2);
+        text.set_hexpand(true);
+        text.append(&name);
+        text.append(&sub);
+
+        let button = gtk4::Button::with_label(if entry.connected {
+            "Disconnect"
+        } else {
+            "Connect"
+        });
+        button.set_valign(gtk4::Align::Center);
+        if !entry.connected && entry.connect.is_none() {
+            button.set_sensitive(false);
+        }
+        let weak = WEAK_VPN.with(|w| w.borrow().clone());
+        let entry = entry.clone();
+        button.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.act(entry.clone());
+            }
+        });
+
+        let hbox = gtk4::Box::new(Orientation::Horizontal, 8);
+        hbox.append(&text);
+        hbox.append(&button);
+        let row = gtk4::ListBoxRow::new();
+        row.set_child(Some(&hbox));
+        row
+    }
+
+    /// File picker for adding a connectable `.ovpn` profile.
+    fn add_profile_dialog(&self) {
+        let filter = gtk4::FileFilter::new();
+        filter.set_name(Some("OpenVPN profiles"));
+        filter.add_pattern("*.ovpn");
+        filter.add_pattern("*.conf");
+        let filters = gtk4::gio::ListStore::new::<gtk4::FileFilter>();
+        filters.append(&filter);
+        let dialog = gtk4::FileDialog::builder()
+            .title("Add VPN profile")
+            .filters(&filters)
+            .build();
+        let weak = WEAK_VPN.with(|w| w.borrow().clone());
+        dialog.open(
+            Some(&self.window),
+            None::<&gtk4::gio::Cancellable>,
+            move |result| {
+                let (Ok(file), Some(view)) = (result, weak.upgrade()) else {
+                    return;
+                };
+                let Some(path) = file.path() else { return };
+                if let Err(err) = vpn::add_profile(&view.profiles_path, path) {
+                    view.hint
+                        .set_label(&format!("Could not add profile: {err}"));
+                }
+                view.refresh();
+            },
+        );
+    }
+}
+
+thread_local! {
+    static WEAK_VPN: RefCell<Weak<VpnView>> = const { RefCell::new(Weak::new()) };
+}
+
+impl VpnView {
+    fn new(
+        window: ApplicationWindow,
+        profiles_path: PathBuf,
+        list: gtk4::ListBox,
+        heading: gtk4::Label,
+        hint: gtk4::Label,
+        tx: async_channel::Sender<VpnMsg>,
+    ) -> Rc<Self> {
+        let view = Rc::new(Self {
+            window,
+            profiles_path,
+            list,
+            heading,
+            hint,
+            tx,
+            in_flight: Cell::new(false),
+        });
+        WEAK_VPN.with(|w| *w.borrow_mut() = Rc::downgrade(&view));
+        view
+    }
+}
+
 fn format_timestamp(ts: i64) -> String {
     gtk4::glib::DateTime::from_unix_local(ts)
         .and_then(|dt| dt.format("%Y-%m-%d %H:%M:%S"))
@@ -510,6 +718,71 @@ pub fn build(app: &Application, ctx: UiContext) {
         None
     };
 
+    // ---- VPN section ----
+    let vpn_view: Option<Rc<VpnView>> = if config.vpn.enabled {
+        let heading = section_heading("VPN");
+        vbox.append(&heading);
+
+        let list = gtk4::ListBox::new();
+        list.set_selection_mode(gtk4::SelectionMode::None);
+        vbox.append(&list);
+
+        let hint = gtk4::Label::builder().xalign(0.0).build();
+        hint.add_css_class("dim-label");
+        vbox.append(&hint);
+
+        let buttons = gtk4::Box::new(Orientation::Horizontal, 8);
+        let refresh_button = gtk4::Button::with_label("Refresh");
+        let add_button = gtk4::Button::with_label("Add .ovpn profile…");
+        buttons.append(&refresh_button);
+        buttons.append(&add_button);
+        vbox.append(&buttons);
+
+        let (tx, rx) = async_channel::unbounded::<VpnMsg>();
+        let view = VpnView::new(
+            window.clone(),
+            crate::paths::vpn_profiles_file(),
+            list,
+            heading,
+            hint,
+            tx,
+        );
+
+        let weak = Rc::downgrade(&view);
+        refresh_button.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.refresh();
+            }
+        });
+        let weak = Rc::downgrade(&view);
+        add_button.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.add_profile_dialog();
+            }
+        });
+        // Re-query whenever the window is shown again.
+        let weak = Rc::downgrade(&view);
+        window.connect_map(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.refresh();
+            }
+        });
+
+        let weak = Rc::downgrade(&view);
+        gtk4::glib::MainContext::default().spawn_local(async move {
+            while let Ok(msg) = rx.recv().await {
+                if let Some(view) = weak.upgrade() {
+                    view.handle(msg);
+                }
+            }
+        });
+
+        view.refresh();
+        Some(view)
+    } else {
+        None
+    };
+
     // ---- Keep-awake section ----
     let awake_controls: Option<(gtk4::DropDown, gtk4::Label, Rc<Cell<bool>>)> =
         if config.keep_awake.enabled {
@@ -557,11 +830,14 @@ pub fn build(app: &Application, ctx: UiContext) {
 
     // ---- 1 Hz timer: network sampling + keep-awake countdown ----
     let mut sampler = NetSampler::new();
+    let mut tick = 0u32;
     {
         let shared = shared.clone();
         let net_label = net_label.clone();
         let awake_controls = awake_controls.clone();
         let enabled = config.clone();
+        let vpn_view = vpn_view.clone();
+        let window = window.clone();
         gtk4::glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
             if enabled.network.enabled
                 && let Ok((rx, tx)) = sampler.sample()
@@ -590,6 +866,15 @@ pub fn build(app: &Application, ctx: UiContext) {
                     dropdown.set_selected(wanted);
                     syncing.set(false);
                 }
+            }
+            // Poll the VPN backends every 10 s while the window is open
+            // so externally changed sessions (dropped, new) stay accurate.
+            tick += 1;
+            if tick.is_multiple_of(10)
+                && window.is_visible()
+                && let Some(view) = &vpn_view
+            {
+                view.refresh();
             }
             ControlFlow::Continue
         });
